@@ -8,6 +8,7 @@ import memfs, { createFsFromVolume, Volume } from "memfs";
 import del from "del";
 
 import middleware from "../src";
+import getFilenameFromUrl from "../src/utils/getFilenameFromUrl";
 
 import getCompiler from "./helpers/getCompiler";
 import isWebpack5 from "./helpers/isWebpack5";
@@ -63,6 +64,130 @@ describe.each([
     }
 
     describe("basic", () => {
+      // @see https://github.com/webpack/webpack-dev-middleware/security/advisories/GHSA-g84c-rxfj-3j2c
+      describe("should not allow path traversal when publicPath has no trailing slash", () => {
+        let compiler;
+
+        const rootPath = path.resolve(
+          __dirname,
+          "./outputs/traversal-no-slash-public-path"
+        );
+        const outputPath = path.resolve(rootPath, "./dist");
+
+        beforeAll((done) => {
+          compiler = getCompiler({
+            ...webpackConfig,
+            output: {
+              filename: "bundle.js",
+              path: outputPath,
+              publicPath: "/static",
+            },
+          });
+
+          instance = middleware(compiler);
+
+          app = framework();
+          app.use(instance);
+
+          listen = listenShorthand(done);
+
+          instance.context.outputFileSystem.mkdirSync(outputPath, {
+            recursive: true,
+          });
+          instance.context.outputFileSystem.writeFileSync(
+            path.resolve(outputPath, "index.html"),
+            "HTML"
+          );
+          // A sensitive file placed one level above the served output root.
+          instance.context.outputFileSystem.writeFileSync(
+            path.resolve(rootPath, "secret.txt"),
+            "TOP SECRET"
+          );
+
+          req = request(app);
+        });
+
+        afterAll(close);
+
+        it('should serve a legitimate file under the "/static" prefix', async () => {
+          const response = await req.get("/static/index.html");
+
+          expect(response.statusCode).toEqual(200);
+        });
+
+        it("should not allow to get files above root", async () => {
+          const response = await req.get("/static../secret.txt");
+
+          expect(response.statusCode).toEqual(403);
+          expect(response.headers["content-type"]).toEqual(
+            "text/html; charset=utf-8"
+          );
+          expect(response.text).toContain("<pre>Forbidden</pre>");
+          expect(response.text).not.toContain("TOP SECRET");
+
+          const extra = {};
+          const filename = getFilenameFromUrl(
+            instance.context,
+            "/static../secret.txt",
+            extra
+          );
+
+          expect(filename).toBeUndefined();
+          expect(extra.errorCode).toEqual(403);
+        });
+
+        it("should refuse a traversal that lands back inside the root", async () => {
+          // `..` that walks out and straight back in resolves to a file that
+          // *is* inside the output root, so the containment check on the final
+          // path has nothing to object to — this one is refused by the guard on
+          // the stripped remainder instead. Served, it would be a second
+          // spelling of `/static/index.html`, and a spelling whose shape is
+          // indistinguishable from an escape.
+          const response = await req.get("/static../dist/index.html");
+
+          expect(response.statusCode).toEqual(403);
+
+          const extra = {};
+          const filename = getFilenameFromUrl(
+            instance.context,
+            "/static../dist/index.html",
+            extra
+          );
+
+          expect(filename).toBeUndefined();
+          expect(extra.errorCode).toEqual(403);
+        });
+
+        it.each([
+          "/static%2e%2e/secret.txt",
+          "/static..%5Csecret.txt",
+          "/static/..%2fsecret.txt",
+        ])("should forbid to get files above root with %s", async (url) => {
+          const response = await req.get(url);
+
+          expect(response.statusCode).toEqual(403);
+          expect(response.text).not.toContain("TOP SECRET");
+        });
+
+        it.each([
+          "/static..%2fsecret.txt",
+          "/static%2e%2e/secret.txt",
+          "/static/../secret.txt",
+        ])("should not allow to get files above root with %s", async (url) => {
+          const response = await req.get(url);
+
+          expect(response.statusCode).not.toEqual(200);
+          expect(response.text).not.toContain("TOP SECRET");
+        });
+
+        it('should return the "400" code for a request containing a null byte', async () => {
+          const response = await req.get("/static/index.html%00");
+
+          expect(response.statusCode).toEqual(400);
+          expect(response.text).toContain("<pre>Bad Request</pre>");
+        });
+      });
+
       describe("should work", () => {
         let compiler;
         let codeContent;
@@ -98,6 +223,10 @@ describe.each([
           });
           instance.context.outputFileSystem.writeFileSync(
             path.resolve(outputPath, "image.svg"),
+            "svg image"
+          );
+          instance.context.outputFileSystem.writeFileSync(
+            path.resolve(outputPath, "image image.svg"),
             "svg image"
           );
           instance.context.outputFileSystem.writeFileSync(
@@ -176,6 +305,36 @@ describe.each([
           );
 
           const response = await req.get("/image.svg");
+
+          expect(response.statusCode).toEqual(200);
+          expect(response.headers["content-length"]).toEqual(
+            fileData.byteLength.toString()
+          );
+          expect(response.headers["content-type"]).toEqual("image/svg+xml");
+        });
+
+        it('should return the "200" code for the "GET" request to the "image.svg" file with "/../"', async () => {
+          const fileData = instance.context.outputFileSystem.readFileSync(
+            path.resolve(outputPath, "image.svg")
+          );
+
+          const response = await req.get("/public/../image.svg");
+
+          expect(response.statusCode).toEqual(200);
+          expect(response.headers["content-length"]).toEqual(
+            fileData.byteLength.toString()
+          );
+          expect(response.headers["content-type"]).toEqual("image/svg+xml");
+        });
+
+        it('should return the "200" code for the "GET" request to the "image.svg" file with "/../../../"', async () => {
+          const fileData = instance.context.outputFileSystem.readFileSync(
+            path.resolve(outputPath, "image.svg")
+          );
+
+          const response = await req.get(
+            "/public/assets/images/../../../image.svg"
+          );
 
           expect(response.statusCode).toEqual(200);
           expect(response.headers["content-length"]).toEqual(
@@ -434,6 +593,29 @@ describe.each([
           );
           expect(fs.existsSync(path.resolve(outputPath, "bundle.js"))).toBe(
             false
+          );
+        });
+
+        it('should return the "200" code for the "GET" request to the "image image.svg" file', async () => {
+          const fileData = instance.context.outputFileSystem.readFileSync(
+            path.resolve(outputPath, "image image.svg")
+          );
+
+          const response = await req.get("/image image.svg");
+
+          expect(response.statusCode).toEqual(200);
+          expect(response.headers["content-length"]).toEqual(
+            fileData.byteLength.toString()
+          );
+          expect(response.headers["content-type"]).toEqual("image/svg+xml");
+        });
+
+        it('should return the "404" code for the "GET" request to the "%FF" file', async () => {
+          const response = await req.get("/%FF");
+
+          expect(response.statusCode).toEqual(404);
+          expect(response.headers["content-type"]).toEqual(
+            "text/html; charset=utf-8"
           );
         });
       });
@@ -2287,6 +2469,7 @@ describe.each([
             output: {
               filename: "bundle.js",
               path: path.resolve(__dirname, "./outputs/write-to-disk-true"),
+              publicPath: "/public/",
             },
           });
 
@@ -2310,7 +2493,7 @@ describe.each([
 
         it("should find the bundle file on disk", (done) => {
           request(app)
-            .get("/bundle.js")
+            .get("/public/bundle.js")
             .expect(200, (error) => {
               if (error) {
                 return done(error);
@@ -2343,6 +2526,25 @@ describe.each([
                 }
               );
             });
+        });
+
+        it("should not allow to get files above root", async () => {
+          const response = await req.get("/public/..%2f../middleware.test.js");
+
+          expect(response.statusCode).toEqual(403);
+          expect(response.headers["content-type"]).toEqual(
+            "text/html; charset=utf-8"
+          );
+          expect(response.text).toEqual(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Error</title>
+</head>
+<body>
+<pre>Forbidden</pre>
+</body>
+</html>`);
         });
       });
 
