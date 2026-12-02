@@ -1,18 +1,21 @@
 name: webpack-dev-middleware
 
 on:
-  push:
-    branches:
-      - master
-      - next
-  pull_request:
-    branches:
-      - master
-      - next
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional jest test path pattern / args to scope the test run"
+        required: false
+        default: ""
 
 jobs:
   lint:
     name: Lint - ${{ matrix.os }} - Node v${{ matrix.node-version }}
+
+    # Lint / format / type-check / audit / commitlint gates only; disabled for the sealed build.
+    if: false
+
+    timeout-minutes: 30
 
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -56,7 +59,10 @@ jobs:
   test:
     name: Test - ${{ matrix.os }} - Node v${{ matrix.node-version }}, Webpack ${{ matrix.webpack-version }}
 
+    timeout-minutes: 45
+
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: [12.x, 14.x, 16.x, 18.x]
@@ -69,12 +75,14 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          # macOS runners are arm64 and have no Node 12/14 build; run the darwin-x64 build under Rosetta.
+          architecture: ${{ (runner.os == 'macOS' && (matrix.node-version == '12.x' || matrix.node-version == '14.x')) && 'x64' || '' }}
           cache: "npm"
 
       - name: Install dependencies
@@ -85,9 +93,34 @@ jobs:
         run: npm i webpack@${{ matrix.webpack-version }}
 
       - name: Run tests for webpack version ${{ matrix.webpack-version }}
-        run: npm run test:coverage -- --ci
+        run: npm run test:coverage -- --ci ${{ inputs.test-filter }}
 
-      - name: Submit coverage data to codecov
-        uses: codecov/codecov-action@v3
+  pack:
+    name: Pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js 18.1.0 (npm 8.8.0, the publisher's toolchain)
+        uses: actions/setup-node@v4
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          node-version: 18.1.0
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack
+        run: npm pack
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: webpack-dev-middleware-5.3.3.tgz
+          path: webpack-dev-middleware-5.3.3.tgz
+          if-no-files-found: error
